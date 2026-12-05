@@ -39,25 +39,30 @@ function withManifestLock<T>(folder: string, fn: () => T): T {
     const deadline = Date.now() + LOCK_DEADLINE_MS;
     let held = false;
     for (;;) {
-        let created = false;
+        let code: string | undefined;
         try {
             fs.closeSync(fs.openSync(lock, 'wx')); // O_CREAT|O_EXCL
-            created = true;
-        } catch {
-            created = false;
-        }
-        if (created) {
             held = true;
+            break;
+        } catch (e) {
+            code = (e as { code?: string }).code;
+        }
+        // Not "someone holds it" (the folder is missing or not writable): no
+        // lock can ever be created here, so waiting would never end. The write
+        // that follows fails and logs the real reason.
+        if (code !== 'EEXIST') {
+            log.warn(`manifest lock not possible in ${folder} (${code})`);
             break;
         }
         // Held by someone else: steal it if it is stale, else retry until the
-        // deadline. A vanished lock (stat throws) just means retry the create.
+        // deadline. Same order as the uploader: a lock that vanished between
+        // the create and the stat waits like a held one, so every pass that
+        // does not steal checks the deadline.
         let stale = false;
         try {
-            const st = fs.statSync(lock);
-            stale = Date.now() - st.mtimeMs > LOCK_STALE_MS;
+            stale = Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
         } catch {
-            stale = true; // gone; loop and re-create immediately
+            stale = false;
         }
         if (stale) {
             fs.rmSync(lock, { force: true });
