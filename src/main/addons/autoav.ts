@@ -36,7 +36,7 @@ import cutMatchVideo, { enqueueCut } from '../cutMatch';
 import { queueLoudness } from '../checks/loudness';
 import { getStore } from '../store';
 import { invokeExpectResponse, invokeLog } from '../window_components/signalR';
-import { readStreamSettings } from '../checks/vmixSettings';
+import { forThisUser, readStreamSettings } from '../checks/vmixSettings';
 
 // glob 7 (the version here; no windowsPathsNoEscape option) treats '\' as
 // its own escape character, not a path separator, so a pattern built with
@@ -1317,6 +1317,7 @@ export default class AutoAV {
             reachable = false;
             recording = false;
         }
+        if (recordFolder) recordFolder = forThisUser(recordFolder);
         const folderChanged = recordFolder !== this.vmixRecordFolder;
         if (folderChanged) this.vmixRecordFolder = recordFolder;
         if (
