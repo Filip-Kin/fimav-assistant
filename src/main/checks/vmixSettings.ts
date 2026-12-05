@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 // vMix autosaves its whole state to %APPDATA%\last.vmix about once a minute.
@@ -100,6 +101,22 @@ function recordFolderOf(recordingSettingsBody: string): string | null {
     if (!file) return null;
     const i = Math.max(file.lastIndexOf('\\'), file.lastIndexOf('/'));
     return i > 0 ? file.slice(0, i) : file;
+}
+
+// A folder in another Windows user's profile (a vMix preset made on a cart
+// whose user was "FIM", loaded on one whose user is "fimvi") pointed at this
+// user's profile instead. Only when the folder is missing: a real folder, or
+// one outside C:\Users, is left as it is.
+export function forThisUser(
+    dir: string,
+    home: string = os.homedir(),
+    exists: (_path: string) => boolean = fs.existsSync
+): string {
+    if (exists(dir)) return dir;
+    const m = /^([A-Za-z]:\\Users\\)([^\\]+)(\\.*)?$/i.exec(dir);
+    const own = /^([A-Za-z]:\\Users\\)([^\\]+)\\?$/i.exec(home);
+    if (!m || !own || m[2].toLowerCase() === own[2].toLowerCase()) return dir;
+    return `${home.replace(/\\$/, '')}${m[3] ?? ''}`;
 }
 
 export function parseStreamSettings(xml: string): VmixStreamSettings | null {

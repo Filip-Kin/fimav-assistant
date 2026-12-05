@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
 import electronLog, { LogFunctions } from 'electron-log';
 import { NetAdapterModel } from 'models/AdvancedAdapterInfo';
 import HWCheckResponse from 'models/HWCheckResponse';
@@ -21,6 +21,21 @@ const SoundVolumeViewPath =
               __dirname,
               '../../../assets/SoundVolumeView/SoundVolumeView.exe'
           );
+
+// The SoundVolumeView left behind by a timeout. One stuck in a kernel-mode
+// wait never dies (see getAudioDevices), so starting a new one every minute
+// only piles them up (23 on FIMVIDEO2, 2026-12-05) and none of them answers.
+// While it is alive no new one starts; once it exits, runs start again.
+let stuckSvv: ChildProcess | null = null;
+
+function svvStuck(): boolean {
+    if (!stuckSvv) return false;
+    if (stuckSvv.exitCode !== null || stuckSvv.signalCode !== null) {
+        stuckSvv = null;
+        return false;
+    }
+    return true;
+}
 
 const pingConfig = {
     timeout: 3,
@@ -539,6 +554,7 @@ export async function fetchAndParseAudioDevices(
 async function getAudioDevices(
     log: LogFunctions
 ): Promise<SoundVolumeViewOutput[]> {
+    if (svvStuck()) return [];
     return new Promise((resolve) => {
         // Run .\SoundVolumeView.exe /Sjson
         const proc = spawn(SoundVolumeViewPath, ['/Sjson']);
@@ -557,8 +573,11 @@ async function getAudioDevices(
         // real kill), its resolve(...) below is a harmless no-op - a
         // Promise only honours the first settle.
         const timer = setTimeout(() => {
-            log.warn('SoundVolumeView did not exit in 10s, giving up on it');
+            log.warn(
+                `SoundVolumeView did not exit in 10s (pid ${proc.pid}); no new run until it exits`
+            );
             proc.kill();
+            stuckSvv = proc;
             resolve([]);
         }, 10000);
         proc.on('error', (err) => {
@@ -663,6 +682,10 @@ async function runSetSoundCommand(
     //     electronLog.debug(cmd, params);
     //     resolve(true);
     // });
+    if (svvStuck()) {
+        electronLog.warn(`SoundVolumeView ${cmd} skipped: an earlier run is stuck`);
+        return false;
+    }
     return new Promise((resolve, reject) => {
         // Spawn the process
         const proc = spawn(SoundVolumeViewPath, [cmd, ...params]);
@@ -675,7 +698,11 @@ async function runSetSoundCommand(
         // resolve/reject below are a harmless no-op - a Promise only
         // honours the first settle.
         const timer = setTimeout(() => {
+            electronLog.warn(
+                `SoundVolumeView ${cmd} did not exit in 10s (pid ${proc.pid})`
+            );
             proc.kill();
+            stuckSvv = proc;
             resolve(false);
         }, 10000);
         // Listen for exit
