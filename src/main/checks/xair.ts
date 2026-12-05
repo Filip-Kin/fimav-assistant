@@ -106,6 +106,138 @@ export function queryXair(
     });
 }
 
+// #region /node reads
+
+// `/node ,s <node>` asks the mixer for a whole node in one reply: an OSC
+// message "node" with one string argument holding the node's lines, as
+// X-Air Edit reads it. A channel's mix node carries its on, fader, main mix
+// and every bus send (level, to-group, tap) at once, so a channel's values
+// arrive together or not at all. Read from the X-Air on cart
+// 11, 2026-12-04:
+//   /ch/15/mix ON  -2.5 ON -100.0000
+//   /ch/15/mix/01  +4.8 OFF POSTEQ -100.0000
+//   /bus/1/config "Live Stream" 3
+// The node is named without a leading slash ("ch/15/mix"); with one the
+// mixer answers with an unrelated node. Values are display units: dB with
+// "-oo" for off, ON/OFF, tap names, names in quotes.
+export function encodeNodeQuery(node: string): Buffer {
+    return Buffer.concat([
+        pad4(Buffer.from('/node', 'ascii')),
+        pad4(Buffer.from(',s', 'ascii')),
+        pad4(Buffer.from(node, 'ascii')),
+    ]);
+}
+
+// A node's lines: address -> fields, quotes taken off.
+export type XairNode = Map<string, string[]>;
+
+export function parseNodeText(text: string): XairNode {
+    const out: XairNode = new Map();
+    text.split('\n').forEach((line) => {
+        const fields = (line.match(/"[^"]*"|\S+/g) ?? []).map((f) =>
+            f.startsWith('"') ? f.slice(1, -1) : f
+        );
+        if (fields.length && fields[0].startsWith('/'))
+            out.set(fields[0], fields.slice(1));
+    });
+    return out;
+}
+
+// A node field as dB ("-oo" = -Infinity), a switch (ON/OFF) or a tap.
+export function nodeDb(f: string | undefined): number | undefined {
+    if (f === undefined) return undefined;
+    if (f === '-oo') return -Infinity;
+    const n = Number(f);
+    return Number.isFinite(n) ? n : undefined;
+}
+
+export function nodeOn(f: string | undefined): boolean | undefined {
+    if (f === 'ON') return true;
+    if (f === 'OFF') return false;
+    return undefined;
+}
+
+// Send taps in /ch/NN/mix/BB/tap order: 0 IN .. 5 GRP.
+const TAPS = ['IN', 'PREEQ', 'POSTEQ', 'PRE', 'POST', 'GRP'];
+export function nodeTap(f: string | undefined): number | undefined {
+    const i = f === undefined ? -1 : TAPS.indexOf(f);
+    return i < 0 ? undefined : i;
+}
+
+// Ask for several nodes. The mixer drops part of a burst of UDP queries,
+// so the queries go out a few ms apart, and the nodes that did not answer
+// within `timeoutMs` are asked once more. A node missing from the result
+// did not answer either time.
+export async function queryXairNodes(
+    host: string,
+    nodes: string[],
+    timeoutMs = 600,
+    port = XAIR_PORT
+): Promise<Map<string, XairNode>> {
+    const wanted = [...new Set(nodes)];
+    const results = new Map<string, XairNode>();
+    const socket = dgram.createSocket('udp4');
+    socket.on('message', (msg) => {
+        try {
+            const [address, a] = readString(msg, 0);
+            const [tags, b] = readString(msg, a);
+            if (address !== 'node' || tags !== ',s') return;
+            const lines = parseNodeText(readString(msg, b)[0]);
+            const first = lines.keys().next().value as string | undefined;
+            const node = first?.slice(1);
+            if (node && wanted.includes(node)) results.set(node, lines);
+        } catch {
+            // not a node reply
+        }
+    });
+    let failed = false;
+    socket.on('error', () => {
+        failed = true;
+    });
+    const ready = await new Promise<boolean>((resolve) => {
+        socket.once('error', () => resolve(false));
+        socket.bind(0, () => resolve(true));
+    });
+    const sleep = (ms: number) =>
+        new Promise((resolve) => {
+            setTimeout(resolve, ms);
+        });
+    const round = async () => {
+        const ask = wanted.filter((n) => !results.has(n));
+        await ask.reduce(
+            (prev, n) =>
+                prev.then(() => {
+                    socket.send(
+                        encodeNodeQuery(n),
+                        port,
+                        host,
+                        () => undefined
+                    );
+                    return sleep(3);
+                }),
+            Promise.resolve() as Promise<unknown>
+        );
+        const until = Date.now() + timeoutMs;
+        while (Date.now() < until && results.size < wanted.length)
+            // eslint-disable-next-line no-await-in-loop
+            await sleep(10);
+    };
+    if (ready) {
+        await round();
+        // Nothing at all: the mixer is not there, no point asking again.
+        if (!failed && results.size > 0 && results.size < wanted.length)
+            await round();
+    }
+    try {
+        socket.close();
+    } catch {
+        // already closed
+    }
+    return results;
+}
+
+// #endregion
+
 // The fader law and the preamp gain law: utils/xairLaw.ts (shared with
 // the UI's on-screen fader).
 export {

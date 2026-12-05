@@ -9,7 +9,14 @@ import HWPing from '../addons/hw-ping';
 import getVmixBandwidth, { streamKeyFromUrl } from '../vmixBandwidth';
 import { listMatches } from '../recordings/matchStore';
 import { getStore } from '../store';
-import { levelToDb, queryXair, XairMeters } from './xair';
+import {
+    nodeDb,
+    nodeOn,
+    nodeTap,
+    queryXair,
+    queryXairNodes,
+    XairMeters,
+} from './xair';
 import { channelGain, GainControl, gainLevelToDb } from '../../utils/xairLaw';
 import XairWatch from './xairWatch';
 import { MIN_TALK_SECONDS, TALK_DB, talkLog } from './talking';
@@ -322,6 +329,9 @@ export interface MixerState {
     dj: MixerSource[];
     game: MixerSource[];
     mics: MixerSource[];
+    // What did not answer, asked twice: source names ("vMixPCL"), "ch/15
+    // name", "Live Stream fader". Empty for a full reading.
+    missing: string[];
 }
 
 function pad2(n: number) {
@@ -332,17 +342,11 @@ function pad2(n: number) {
 // about. Sources are found by name, as FIM's scenes name them: the bus named
 // "Stream" (else Bus 1), "DJ" channels (not "Stream DJ"), match sounds on the
 // aux return (17+18, "vMix PC") or channels named vMix/FMS/Game, and the
-// mics on channels 1 and 2.
+// mics on channels 1 and 2. Names and mix settings come as whole nodes
+// (queryXairNodes): no answer at all is "not reachable"; a node that did not
+// answer is listed in `missing`, so a check can tell "no reading" from a
+// setting that is wrong.
 async function readMixer(host: string): Promise<MixerState> {
-    const names = [
-        ...Array.from(
-            { length: 16 },
-            (_, i) => `/ch/${pad2(i + 1)}/config/name`
-        ),
-        '/rtn/aux/config/name',
-        ...Array.from({ length: 6 }, (_, i) => `/bus/${i + 1}/config/name`),
-    ];
-    const got = await queryXair(host, names);
     const empty: MixerState = {
         at: Date.now(),
         reachable: false,
@@ -351,24 +355,40 @@ async function readMixer(host: string): Promise<MixerState> {
         dj: [],
         game: [],
         mics: [],
+        missing: [],
     };
+    const chNode = (i: number) => `ch/${pad2(i + 1)}/config`;
+    const busNode = (b: number) => `bus/${b}/config`;
+    const nameNodes = [
+        ...Array.from({ length: 16 }, (_, i) => chNode(i)),
+        'rtn/aux/config',
+        ...Array.from({ length: 6 }, (_, i) => busNode(i + 1)),
+    ];
+    const got = await queryXairNodes(host, nameNodes);
     if (got.size === 0) return empty;
+    const missing: string[] = [];
 
-    const name = (a: string) => String(got.get(a) ?? '').trim();
+    const name = (node: string) =>
+        String(got.get(node)?.get(`/${node}`)?.[0] ?? '').trim();
     let streamBus = 1;
     for (let b = 1; b <= 6; b += 1) {
-        if (/stream/i.test(name(`/bus/${b}/config/name`))) {
+        if (/stream/i.test(name(busNode(b)))) {
             streamBus = b;
             break;
         }
     }
+    // A name that did not arrive could be a DJ or match-sound channel (or
+    // the stream bus): the roles are not certain.
+    nameNodes
+        .filter((n) => !got.has(n))
+        .forEach((n) => missing.push(`${n.split('/config')[0]} name`));
     const channels: MixerSource[] = Array.from({ length: 16 }, (_, i) => ({
-        name: name(`/ch/${pad2(i + 1)}/config/name`) || `Ch ${i + 1}`,
+        name: name(chNode(i)) || `Ch ${i + 1}`,
         path: `/ch/${pad2(i + 1)}`,
         meter: i,
     }));
     const aux: MixerSource = {
-        name: name('/rtn/aux/config/name') || 'Aux (17+18)',
+        name: name('rtn/aux/config') || 'Aux (17+18)',
         path: '/rtn/aux',
         meter: 16,
         stereo: true,
@@ -381,43 +401,44 @@ async function readMixer(host: string): Promise<MixerState> {
         game = [aux, ...game];
     const mics = channels.slice(0, 2);
 
-    const sources = [...dj, ...game, ...mics];
+    const sources = [...new Set([...dj, ...game, ...mics])];
     const sendPad = pad2(streamBus);
     const isCh = (s: MixerSource) => s.path.startsWith('/ch/');
-    const mixAddrs = sources.flatMap((s) => [
-        `${s.path}/mix/on`,
-        `${s.path}/mix/fader`,
-        `${s.path}/mix/lr`,
-        `${s.path}/mix/${sendPad}/level`,
-        `${s.path}/mix/${sendPad}/tap`,
-        // A channel's input, for its preamp gain.
-        ...(isCh(s)
-            ? [`${s.path}/config/insrc`, `${s.path}/preamp/rtnsw`]
-            : []),
-    ]);
-    const busFader = `/bus/${streamBus}/mix/fader`;
-    const mix = await queryXair(host, [...mixAddrs, busFader]);
+    const mixNode = (s: MixerSource) => `${s.path.slice(1)}/mix`;
+    const busMix = `bus/${streamBus}/mix`;
+    const mix = await queryXairNodes(host, [...sources.map(mixNode), busMix]);
     sources.forEach((s) => {
-        const v = (k: string) => mix.get(`${s.path}/mix/${k}`);
-        if (v('on') !== undefined) s.on = Number(v('on')) === 1;
-        if (v('fader') !== undefined) s.faderDb = levelToDb(Number(v('fader')));
-        if (v('lr') !== undefined) s.lr = Number(v('lr')) === 1;
-        const send = v(`${sendPad}/level`);
-        if (send !== undefined) s.streamSendDb = levelToDb(Number(send));
-        const tap = v(`${sendPad}/tap`);
-        if (tap !== undefined) s.streamTap = Number(tap);
-        if (isCh(s)) {
-            const num = (a: string) =>
-                mix.has(a) ? Number(mix.get(a)) : undefined;
-            s.gain =
-                channelGain(
-                    s.path,
-                    num(`${s.path}/config/insrc`),
-                    num(`${s.path}/preamp/rtnsw`)
-                ) ?? undefined;
+        const node = mix.get(mixNode(s));
+        if (!node) {
+            missing.push(s.name);
+            return;
         }
+        // /ch/NN/mix: on, fader, main mix, pan.
+        const main = node.get(`${s.path}/mix`) ?? [];
+        s.on = nodeOn(main[0]);
+        s.faderDb = nodeDb(main[1]);
+        s.lr = nodeOn(main[2]);
+        // /ch/NN/mix/BB: level, to group, tap, pan.
+        const send = node.get(`${s.path}/mix/${sendPad}`) ?? [];
+        s.streamSendDb = nodeDb(send[0]);
+        s.streamTap = nodeTap(send[2]);
     });
-    // The gains themselves (the aux return has none).
+    // The input gains (the aux return has none), single values: a missing
+    // one only leaves the talking gate at the raw meter.
+    const inputAddrs = sources
+        .filter(isCh)
+        .flatMap((s) => [`${s.path}/config/insrc`, `${s.path}/preamp/rtnsw`]);
+    const inputs = await queryXair(host, inputAddrs);
+    sources.filter(isCh).forEach((s) => {
+        const num = (a: string) =>
+            inputs.has(a) ? Number(inputs.get(a)) : undefined;
+        s.gain =
+            channelGain(
+                s.path,
+                num(`${s.path}/config/insrc`),
+                num(`${s.path}/preamp/rtnsw`)
+            ) ?? undefined;
+    });
     const withGain = sources.filter((s) => s.gain);
     const gains = withGain.length
         ? await queryXair(
@@ -429,18 +450,19 @@ async function readMixer(host: string): Promise<MixerState> {
         const g = gains.get(s.gain!.address);
         if (g !== undefined) s.gainDb = gainLevelToDb(Number(g), s.gain!);
     });
-    const fdr = (a: string) =>
-        mix.has(a) ? levelToDb(Number(mix.get(a))) : undefined;
+    const bus = mix.get(busMix)?.get(`/${busMix}`);
+    if (!bus)
+        missing.push(`${name(busNode(streamBus)) || `Bus ${streamBus}`} fader`);
     return {
         at: Date.now(),
         reachable: true,
-        streamBusFaderDb: fdr(busFader),
+        streamBusFaderDb: nodeDb(bus?.[1]),
         streamBus,
-        streamBusName:
-            name(`/bus/${streamBus}/config/name`) || `Bus ${streamBus}`,
+        streamBusName: name(busNode(streamBus)) || `Bus ${streamBus}`,
         dj,
         game,
         mics,
+        missing,
     };
 }
 
@@ -751,6 +773,7 @@ export default class Checks extends EventEmitter {
                       dj: m.dj.map(src),
                       matchSounds: m.game.map(src),
                       mics: m.mics.map(src),
+                      missing: m.missing,
                       lastChangeAt: this.mixerWatch.lastAt || null,
                   }
                 : null,
@@ -944,7 +967,10 @@ export default class Checks extends EventEmitter {
         // ping comes back (hw-change), so a mixer powered on later is read.
         const host = HWPing.Instance.mixerAddress();
         if (host) this.mixerWatch.start(host);
-        if (host && (this.dirty.mixer || !this.mixer)) {
+        // A reading with gaps is taken again after 10 s.
+        const gaps =
+            !!this.mixer?.missing.length && now - this.mixer.at >= 10000;
+        if (host && (this.dirty.mixer || !this.mixer || gaps)) {
             this.dirty.mixer = false;
             this.mixer = await readMixer(host).catch(() => null);
         }
@@ -1331,6 +1357,19 @@ export default class Checks extends EventEmitter {
             this.set('dj-stream', 'unknown', 'X-Air not answering');
             return;
         }
+        // A name or a DJ mix node that did not answer: no verdict, rather
+        // than "off" for a send that was never read.
+        const unread = m.missing.filter(
+            (x) => x.endsWith(' name') || m.dj.some((c) => c.name === x)
+        );
+        if (unread.length) {
+            this.set(
+                'dj-stream',
+                'unknown',
+                `No X-Air reading: ${unread.join(', ')}`
+            );
+            return;
+        }
         if (!m.dj.length) {
             this.set('dj-stream', 'unknown', 'No DJ channel on X-Air');
             return;
@@ -1393,7 +1432,19 @@ export default class Checks extends EventEmitter {
                 });
         }
         const m = this.mixer;
-        if (m?.reachable && m.game.length) {
+        // A name or a match-sound mix node that did not answer: no verdict
+        // on the X-Air side, rather than "not sent" for a send never read.
+        const unread = m?.reachable
+            ? m.missing.filter(
+                  (x) => x.endsWith(' name') || m.game.some((g) => g.name === x)
+              )
+            : [];
+        if (unread.length) {
+            problems.push({
+                state: 'unknown',
+                text: `No X-Air reading: ${unread.join(', ')}`,
+            });
+        } else if (m?.reachable && m.game.length) {
             const venue = m.game.filter(
                 (s) =>
                     s.on !== false &&
@@ -1432,7 +1483,9 @@ export default class Checks extends EventEmitter {
             return;
         }
         const worst =
-            problems.find((p) => p.state === 'critical') ?? problems[0];
+            problems.find((p) => p.state === 'critical') ??
+            problems.find((p) => p.state === 'warning') ??
+            problems[0];
         this.set('match-sounds', worst.state, worst.text, worst.fix);
     }
 
