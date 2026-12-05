@@ -14,6 +14,8 @@ let vmix: any = null;
 let match: { label: string; level: string } | null = null;
 let bandwidth: any = { supported: true, streams: [] };
 let mixer = new Map<string, string | number>();
+// X-Air nodes that do not answer (a dropped UDP reply), set per test.
+let droppedNodes = new Set<string>();
 let captionsRunning = true;
 let captionsPhase = 'running';
 // live-captions' /api/events stream as AddonEvents exposes it.
@@ -191,6 +193,48 @@ jest.mock('../main/checks/xair', () => {
             new Map(
                 addrs.filter((a) => mixer.has(a)).map((a) => [a, mixer.get(a)])
             ),
+        // /node replies built from the same address map, in the mixer's
+        // display units. An empty map is a mixer that is not there.
+        queryXairNodes: async (_h: string, nodes: string[]) => {
+            const out = new Map<string, Map<string, string[]>>();
+            if (!mixer.size) return out;
+            const db = (a: string, dflt: string) => {
+                if (!mixer.has(a)) return dflt;
+                const d = actual.levelToDb(Number(mixer.get(a)));
+                if (!Number.isFinite(d)) return '-oo';
+                return `${d >= 0 ? '+' : ''}${d.toFixed(1)}`;
+            };
+            const sw = (a: string) =>
+                mixer.has(a) && Number(mixer.get(a)) !== 1 ? 'OFF' : 'ON';
+            const taps = ['IN', 'PREEQ', 'POSTEQ', 'PRE', 'POST', 'GRP'];
+            nodes
+                .filter((n) => !droppedNodes.has(n))
+                .forEach((n) => {
+                    const p = `/${n}`;
+                    const lines = new Map<string, string[]>();
+                    if (n.endsWith('/config')) {
+                        lines.set(p, [String(mixer.get(`${p}/name`) ?? '')]);
+                    } else {
+                        lines.set(p, [
+                            sw(`${p}/on`),
+                            db(`${p}/fader`, '0.0'),
+                            sw(`${p}/lr`),
+                            '0.0000',
+                        ]);
+                        for (let b = 1; b <= 6; b += 1) {
+                            const bp = `${p}/${String(b).padStart(2, '0')}`;
+                            const tap = mixer.get(`${bp}/tap`);
+                            lines.set(bp, [
+                                db(`${bp}/level`, '-oo'),
+                                'OFF',
+                                tap === undefined ? '-' : taps[Number(tap)],
+                            ]);
+                        }
+                    }
+                    out.set(n, lines);
+                });
+            return out;
+        },
         XairMeters: class {
             latest: number[] = [];
 
@@ -321,6 +365,7 @@ beforeEach(() => {
     };
     hwPingedAt = T0;
     mixer = fimMixer();
+    droppedNodes = new Set();
     captionsRunning = true;
     captionsPhase = 'running';
     // live-captions' event stream: up, with its YouTube status.
@@ -541,6 +586,38 @@ describe('stream checks', () => {
         expect(get('match-sounds')).toMatchObject({
             state: 'warning',
             detail: 'vMix PC not sent to Live Stream',
+        });
+    });
+
+    it('a match-sound mix node that never answers is no reading, not "not sent"', async () => {
+        droppedNodes = new Set(['rtn/aux/mix']);
+        await tick(1);
+        expect(get('match-sounds')).toMatchObject({
+            state: 'unknown',
+            detail: 'No X-Air reading: vMix PC',
+        });
+        // It answers on the next read (10 s later): the real verdict.
+        droppedNodes = new Set();
+        await tick(11);
+        expect(get('match-sounds')).toMatchObject({ state: 'ok' });
+    });
+
+    it('a channel name that never answers leaves the DJ check without a verdict', async () => {
+        droppedNodes = new Set(['ch/03/config']);
+        await tick(1);
+        expect(get('dj-stream')).toMatchObject({
+            state: 'unknown',
+            detail: 'No X-Air reading: ch/03 name',
+        });
+    });
+
+    it('a mixer that answers nothing is not answering', async () => {
+        mixer = new Map();
+        checks.mixer = null;
+        await tick(1);
+        expect(get('dj-stream')).toMatchObject({
+            state: 'unknown',
+            detail: 'X-Air not answering',
         });
     });
 
@@ -1290,10 +1367,7 @@ describe('vMix autosave', () => {
     // Filename in last.vmix is the only place its record folder exists
     // while vMix isn't actively recording.
     it('is null with no Filename (older autosave, or recorder 1 never configured)', () => {
-        const noFilename = xml.replace(
-            /<Filename>.*?<\/Filename>/,
-            ''
-        );
+        const noFilename = xml.replace(/<Filename>.*?<\/Filename>/, '');
         expect(parseStreamSettings(noFilename)?.recordFolder).toBeNull();
     });
 

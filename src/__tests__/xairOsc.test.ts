@@ -1,5 +1,14 @@
 import dgram from 'dgram';
-import { queryXair, setXair, writeXair } from '../main/checks/xair';
+import {
+    nodeDb,
+    nodeOn,
+    nodeTap,
+    parseNodeText,
+    queryXair,
+    queryXairNodes,
+    setXair,
+    writeXair,
+} from '../main/checks/xair';
 import XairWatch from '../main/checks/xairWatch';
 import { dbToLevel, FADER_STEPS } from '../utils/xairLaw';
 
@@ -160,6 +169,132 @@ describe('X-Air OSC writes', () => {
         } finally {
             watch.stop();
             x.close();
+        }
+    });
+});
+
+// A fake X-Air answering `/node ,s <node>` with the node's text, as the
+// mixer on cart 11 did on 2026-12-04. The first query of each node in
+// `dropFirst` goes unanswered, like a reply lost from a UDP burst.
+function fakeNodeXair(nodes: Record<string, string>, dropFirst: string[]) {
+    const sock = dgram.createSocket('udp4');
+    const asked: string[] = [];
+    sock.on('message', (msg, rinfo) => {
+        const [address, a] = str(msg, 0);
+        const [tags, b] = str(msg, a);
+        if (address !== '/node' || tags !== ',s') return;
+        const node = str(msg, b)[0];
+        asked.push(node);
+        const text = nodes[node];
+        if (text === undefined) return;
+        if (
+            dropFirst.includes(node) &&
+            asked.filter((n) => n === node).length === 1
+        )
+            return;
+        sock.send(
+            Buffer.concat([
+                pad4(Buffer.from('node')),
+                pad4(Buffer.from(',s')),
+                pad4(Buffer.from(text)),
+            ]),
+            rinfo.port,
+            rinfo.address
+        );
+    });
+    return new Promise<{ port: number; close: () => void; asked: string[] }>(
+        (resolve) => {
+            sock.bind(0, '127.0.0.1', () =>
+                resolve({
+                    port: sock.address().port,
+                    close: () => sock.close(),
+                    asked,
+                })
+            );
+        }
+    );
+}
+
+describe('X-Air /node reads', () => {
+    const cart11 = {
+        'ch/15/config': '/ch/15/config "vMixPCL" 10 In15 U01\n',
+        'ch/15/mix': [
+            '/ch/15/mix ON  -2.5 ON -100.0000',
+            '/ch/15/mix/01  +4.8 OFF POSTEQ -100.0000',
+            '/ch/15/mix/02  +4.8 OFF POSTEQ',
+            '',
+        ].join('\n'),
+        'ch/03/mix': [
+            '/ch/03/mix ON  +1.7 ON -100.0000',
+            '/ch/03/mix/01   -oo OFF POSTEQ -100.0000',
+            '',
+        ].join('\n'),
+    };
+
+    it('parses names, switches, dB and taps', () => {
+        const mix = parseNodeText(cart11['ch/15/mix']);
+        const main = mix.get('/ch/15/mix')!;
+        expect(nodeOn(main[0])).toBe(true);
+        expect(nodeDb(main[1])).toBe(-2.5);
+        expect(nodeOn(main[2])).toBe(true);
+        const send = mix.get('/ch/15/mix/01')!;
+        expect(nodeDb(send[0])).toBe(4.8);
+        expect(nodeTap(send[2])).toBe(2);
+        expect(
+            nodeDb(parseNodeText(cart11['ch/03/mix']).get('/ch/03/mix/01')![0])
+        ).toBe(-Infinity);
+        expect(
+            parseNodeText(cart11['ch/15/config']).get('/ch/15/config')![0]
+        ).toBe('vMixPCL');
+    });
+
+    it('asks again for a node whose reply was lost', async () => {
+        const x = await fakeNodeXair(cart11, ['ch/15/mix']);
+        try {
+            const got = await queryXairNodes(
+                '127.0.0.1',
+                ['ch/15/config', 'ch/15/mix', 'ch/03/mix'],
+                300,
+                x.port
+            );
+            expect([...got.keys()].sort()).toEqual([
+                'ch/03/mix',
+                'ch/15/config',
+                'ch/15/mix',
+            ]);
+            expect(x.asked.filter((n) => n === 'ch/15/mix')).toHaveLength(2);
+        } finally {
+            x.close();
+        }
+    });
+
+    it('a node that never answers is missing; nothing at all is asked once', async () => {
+        const x = await fakeNodeXair(cart11, []);
+        try {
+            const got = await queryXairNodes(
+                '127.0.0.1',
+                ['ch/15/mix', 'ch/09/mix'],
+                200,
+                x.port
+            );
+            expect(got.has('ch/15/mix')).toBe(true);
+            expect(got.has('ch/09/mix')).toBe(false);
+            expect(x.asked.filter((n) => n === 'ch/09/mix')).toHaveLength(2);
+        } finally {
+            x.close();
+        }
+        const none = await fakeNodeXair({}, []);
+        try {
+            const got = await queryXairNodes(
+                '127.0.0.1',
+                ['ch/15/mix'],
+                200,
+                none.port
+            );
+            expect(got.size).toBe(0);
+            expect(none.asked).toEqual(['ch/15/mix']);
+        } finally {
+            none.close();
         }
     });
 });
