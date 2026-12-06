@@ -117,10 +117,22 @@ export default function startStatusApi(sources: StatusApiSources) {
             phase: LiveCaptions.Instance.getPhase(),
             version: LiveCaptions.Instance.getVersion(),
         }),
-        // FTC Live scorekeeper connection and the FTC recorder.
+        // FTC Live scorekeeper connection and the FTC recorder (division 1),
+        // plus every division's connection, event and last update, division
+        // 1 first, for Companion variables per division.
         ftc: () => ({
             ...FtcScorekeeper.Instance.getStatus(),
             recorder: AutoAV.Instance.ftcRecorderSummary(),
+            divisions: FtcScorekeeper.allStatus().map((d) => ({
+                division: d.division,
+                address: d.address,
+                connected: d.connected,
+                eventCode: d.eventCode,
+                eventName: d.eventName,
+                fieldCount: d.fieldCount,
+                error: d.error,
+                lastUpdate: d.lastUpdate,
+            })),
         }),
         // YouTube uploader: state and queue counts only. Counts come from its
         // event stream, so nothing here reads the uploader's event config.

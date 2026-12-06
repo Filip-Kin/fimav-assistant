@@ -70,6 +70,16 @@ export type AppConfig = {
         // match-end event, and off-season events can change the timing.
         matchSeconds: number;
         tailSeconds: number;
+        // Divisions 2 and up (models/Ftc FtcDivisionSettings). Empty at a
+        // one-event setup.
+        divisions: {
+            address: string;
+            eventCode: string;
+            triggers: Record<
+                string,
+                { page: number; row: number; column: number }
+            >;
+        }[];
     };
     // YouTube + TBA upload settings for the Upload tab. Stored here only, and
     // pushed to the youtube-tba-upload process (POST /api/upload/config) when
@@ -234,6 +244,7 @@ export function createStore(): Store<AppConfig> {
                     triggers: { type: 'object', default: {} },
                     matchSeconds: { type: 'number', default: 158 },
                     tailSeconds: { type: 'number', default: 5 },
+                    divisions: { type: 'array', default: [] },
                 },
                 default: {
                     address: '',
@@ -242,6 +253,7 @@ export function createStore(): Store<AppConfig> {
                     triggers: {},
                     matchSeconds: 158,
                     tailSeconds: 5,
+                    divisions: [],
                 },
             },
             upload: {

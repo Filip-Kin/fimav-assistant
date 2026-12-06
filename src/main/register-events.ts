@@ -31,6 +31,7 @@ import LiveCaptions from './addons/live-captions';
 import YoutubeUploaderAddon from './addons/upload-helper';
 import AudienceDisplayAddon from './addons/audience-display';
 import FtcScorekeeper from './addons/ftc-scorekeeper';
+import { FtcDivisionSettings, FtcTriggerMap } from '../models/Ftc';
 import getVmixBandwidth, { streamKeyFromUrl } from './vmixBandwidth';
 import { AutoAVStatus } from '../models/AutoAVStatus';
 import { MatchRecord } from '../models/MatchRecord';
@@ -453,13 +454,40 @@ export default function registerAllEvents(window: BrowserWindow | null) {
         invoke('GetStreamInfo');
     });
 
+    // One event: one Live Captions input, as always. FTC divisions: one per
+    // division ("Live Captions", "Live Captions 2", ...), adding only those
+    // vMix does not have yet.
     ipcMain.on('vmix:addLiveCaptionsInput', async (event) => {
         try {
-            await VmixService.Instance.AddLiveCaptionsInput();
+            const list = store.get('ftc.divisions', []);
+            const extra =
+                AutoAV.Instance.isFtc() && Array.isArray(list)
+                    ? list.length
+                    : 0;
+            let added = 1;
+            if (!extra) await VmixService.Instance.AddLiveCaptionsInput();
+            else {
+                const titles = await VmixService.Instance.InputTitles();
+                const outputs = [...Array(extra + 1).keys()].filter(
+                    (o) =>
+                        !titles.includes(
+                            o > 0 ? `Live Captions ${o + 1}` : 'Live Captions'
+                        )
+                );
+                // eslint-disable-next-line no-restricted-syntax
+                for (const o of outputs) {
+                    // eslint-disable-next-line no-await-in-loop
+                    await VmixService.Instance.AddLiveCaptionsInput(o);
+                }
+                added = outputs.length;
+            }
             event.reply('vmix:action', {
                 ok: true,
                 action: 'addLiveCaptionsInput',
-                message: 'Added Live Captions input to vMix',
+                message:
+                    added === 1
+                        ? 'Added Live Captions input to vMix'
+                        : `Added ${added} Live Captions inputs to vMix`,
             });
         } catch (e) {
             event.reply('vmix:action', {
@@ -844,6 +872,29 @@ export default function registerAllEvents(window: BrowserWindow | null) {
     FtcScorekeeper.Instance.on('status', (s) =>
         window?.webContents.send('ftc:status', s)
     );
+    // Every division's status, division 1 first.
+    FtcScorekeeper.divisionEvents.on('status', (list) =>
+        window?.webContents.send('ftc:divisions', list)
+    );
+
+    const cleanAddress = (a: string) =>
+        a
+            .trim()
+            .replace(/^https?:\/\//, '')
+            .replace(/\/+$/, '');
+
+    const ftcDivisions = (): FtcDivisionSettings[] => {
+        const list = store.get('ftc.divisions', []);
+        return Array.isArray(list) ? list : [];
+    };
+
+    // What a reconnect depends on: every division's address and event.
+    const ftcConnectKey = () =>
+        JSON.stringify([
+            store.get('ftc.address', ''),
+            store.get('ftc.eventCode', ''),
+            ftcDivisions().map((d) => [d.address, d.eventCode]),
+        ]);
 
     const ftcSettings = () => ({
         address: store.get('ftc.address', ''),
@@ -852,42 +903,58 @@ export default function registerAllEvents(window: BrowserWindow | null) {
         triggers: store.get('ftc.triggers', {}),
         matchSeconds: store.get('ftc.matchSeconds', 158),
         tailSeconds: store.get('ftc.tailSeconds', 5),
+        divisions: ftcDivisions(),
     });
 
     ipcMain.on('ftc:getState', (event) => {
         event.reply('ftc:status', FtcScorekeeper.Instance.getStatus());
         event.reply('ftc:settings', ftcSettings());
+        event.reply('ftc:divisions', FtcScorekeeper.allStatus());
     });
 
-    // Address / event / automations. A changed address or event reconnects.
+    // Address / event / automations / divisions. A changed address or event,
+    // or a division added or removed, reconnects. `triggers` is division 1's,
+    // `divisionTriggers` division 2 and up's.
     ipcMain.on('ftc:saveSettings', (event, [s]) => {
-        const before = ftcSettings();
+        const before = ftcConnectKey();
         if (typeof s?.address === 'string')
-            store.set(
-                'ftc.address',
-                s.address
-                    .trim()
-                    .replace(/^https?:\/\//, '')
-                    .replace(/\/+$/, '')
-            );
+            store.set('ftc.address', cleanAddress(s.address));
         if (typeof s?.eventCode === 'string')
             store.set('ftc.eventCode', s.eventCode.trim());
         if (typeof s?.automations === 'boolean')
             store.set('ftc.automations', s.automations);
+        if (Array.isArray(s?.divisions)) {
+            // Address and event come from Settings; triggers stay as the
+            // Bitfocus tab saved them, matched by position.
+            const old = ftcDivisions();
+            store.set(
+                'ftc.divisions',
+                s.divisions.map(
+                    (d: Partial<FtcDivisionSettings>, i: number) => ({
+                        address: cleanAddress(String(d?.address ?? '')),
+                        eventCode: String(d?.eventCode ?? '').trim(),
+                        triggers: old[i]?.triggers ?? {},
+                    })
+                )
+            );
+        }
         if (s?.triggers && typeof s.triggers === 'object')
             store.set('ftc.triggers', s.triggers);
+        // Division 2 and up's triggers, in division order.
+        if (Array.isArray(s?.divisionTriggers)) {
+            const list = ftcDivisions();
+            s.divisionTriggers.forEach((t: unknown, i: number) => {
+                if (!list[i] || !t || typeof t !== 'object') return;
+                list[i] = { ...list[i], triggers: t as FtcTriggerMap };
+            });
+            store.set('ftc.divisions', list);
+        }
         if (Number.isFinite(s?.matchSeconds) && s.matchSeconds > 0)
             store.set('ftc.matchSeconds', s.matchSeconds);
         if (Number.isFinite(s?.tailSeconds) && s.tailSeconds >= 0)
             store.set('ftc.tailSeconds', s.tailSeconds);
-        const after = ftcSettings();
-        if (
-            before.address !== after.address ||
-            before.eventCode !== after.eventCode
-        ) {
-            FtcScorekeeper.Instance.start();
-        }
-        event.reply('ftc:settings', after);
+        if (before !== ftcConnectKey()) FtcScorekeeper.startAll();
+        event.reply('ftc:settings', ftcSettings());
     });
 
     // With neither field system answering, look for a scorekeeper on the
@@ -899,16 +966,26 @@ export default function registerAllEvents(window: BrowserWindow | null) {
     });
 
     // The scorekeeper's event list for the event dropdown in Auto AV settings.
-    ipcMain.on('ftc:listEvents', async (event) => {
-        const address = store.get('ftc.address', '').trim();
+    // An address argument lists another division's scorekeeper.
+    ipcMain.on('ftc:listEvents', async (event, args) => {
+        const asked = Array.isArray(args) ? args[0] : undefined;
+        const address =
+            typeof asked === 'string' && asked.trim()
+                ? cleanAddress(asked)
+                : store.get('ftc.address', '').trim();
         try {
             if (!address) throw new Error('No scorekeeper address');
             event.reply('ftc:events', {
+                address,
                 events: await FtcScorekeeper.listEvents(address),
             });
         } catch (e) {
             log.warn('FTC event list failed', e);
-            event.reply('ftc:events', { events: [], error: String(e) });
+            event.reply('ftc:events', {
+                address,
+                events: [],
+                error: String(e),
+            });
         }
     });
 

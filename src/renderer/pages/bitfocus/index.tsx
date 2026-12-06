@@ -160,17 +160,61 @@ const customAdEventsAt = (
 
 // FTC trigger options: every stream update type, per field when the event
 // has more than one. Before the scorekeeper answers, offer two fields (FIM
-// runs one or two).
-const ftcTriggerOptions = (fieldCount: number): TriggerOption[] =>
-    [...Array(fieldCount).keys()].flatMap((i) =>
-        FTC_UPDATE_TYPES.map((t) => ({
-            value: `${t}:${i + 1}`,
-            label:
-                fieldCount > 1
-                    ? `${FTC_UPDATE_LABELS[t]} · Field ${i + 1}`
-                    : FTC_UPDATE_LABELS[t],
-        }))
+// runs one or two). At a divisional championship every division's updates
+// are offered, ids for division 2 and up prefixed "d<N>|" (ftcAllTriggers).
+const ftcTriggerOptions = (
+    fieldCounts: number[]
+): TriggerOption[] =>
+    fieldCounts.flatMap((fieldCount, d) =>
+        [...Array(fieldCount).keys()].flatMap((i) =>
+            FTC_UPDATE_TYPES.map((t) => {
+                const base =
+                    fieldCount > 1
+                        ? `${FTC_UPDATE_LABELS[t]} · Field ${i + 1}`
+                        : FTC_UPDATE_LABELS[t];
+                return {
+                    value: d === 0 ? `${t}:${i + 1}` : `d${d + 1}|${t}:${i + 1}`,
+                    label:
+                        fieldCounts.length > 1
+                            ? `Division ${d + 1} · ${base}`
+                            : base,
+                };
+            })
+        )
     );
+
+// Every division's triggers in one map: division 1's ids as stored, division
+// 2 and up's prefixed "d<N>|".
+const ftcAllTriggers = (ftc: FtcSettings | null): FtcTriggerMap => {
+    const all: FtcTriggerMap = { ...(ftc?.triggers ?? {}) };
+    (ftc?.divisions ?? []).forEach((d, i) =>
+        Object.entries(d.triggers ?? {}).forEach(([id, loc]) => {
+            all[`d${i + 2}|${id}`] = loc;
+        })
+    );
+    return all;
+};
+
+// Split ftcAllTriggers' map back into division 1's and division 2+'s.
+const ftcSplitTriggers = (
+    all: FtcTriggerMap,
+    divisionCount: number
+): { triggers: FtcTriggerMap; divisionTriggers: FtcTriggerMap[] } => {
+    const triggers: FtcTriggerMap = {};
+    const divisionTriggers: FtcTriggerMap[] = [
+        ...Array(divisionCount).keys(),
+    ].map(() => ({}));
+    Object.entries(all).forEach(([id, loc]) => {
+        const m = /^d(\d+)\|(.+)$/.exec(id);
+        if (!m) {
+            triggers[id] = loc;
+            return;
+        }
+        const target = divisionTriggers[Number(m[1]) - 2];
+        if (target) target[m[2]] = loc;
+    });
+    return { triggers, divisionTriggers };
+};
 
 const ftcTriggersAt = (
     triggers: FtcTriggerMap,
@@ -1009,6 +1053,10 @@ export default function Bitfocus() {
     const [ftcStatus, setFtcStatus] = useState<FtcScorekeeperStatus | null>(
         null
     );
+    // Every division's status, division 1 first.
+    const [ftcDivisions, setFtcDivisions] = useState<FtcScorekeeperStatus[]>(
+        []
+    );
     const ftcSaveRef = useRef(false);
 
     const loadAll = useCallback(() => {
@@ -1088,6 +1136,10 @@ export default function Bitfocus() {
             'ftc:status',
             (st: FtcScorekeeperStatus) => setFtcStatus(st)
         );
+        const offFtcDivisions = ipcRenderer.on(
+            'ftc:divisions',
+            (list: FtcScorekeeperStatus[]) => setFtcDivisions(list)
+        );
         const offAutoav = ipcRenderer.on(
             'autoav:status',
             (st: AutoAVStatus) => {
@@ -1119,6 +1171,7 @@ export default function Bitfocus() {
             offResult();
             offFtc();
             offFtcStatus();
+            offFtcDivisions();
             offPreview();
         };
     }, [loadAll]);
@@ -1251,6 +1304,14 @@ export default function Bitfocus() {
         triggerSource = 'customAd';
     else if (program) triggerSource = 'fms';
     const ftcFields = ftcStatus?.connected ? ftcStatus.fieldCount : 2;
+    // Field count per division, division 1 first.
+    const ftcFieldCounts = [
+        ftcFields,
+        ...(ftc?.divisions ?? []).map((_, i) => {
+            const st = ftcDivisions.find((d) => d.division === i + 2);
+            return st?.connected ? st.fieldCount : 2;
+        }),
+    ];
     let triggerOptions: TriggerOption[] | null = null;
     if (triggerSource === 'fms') triggerOptions = fms && FMS_BITFOCUS_EVENTS;
     else if (triggerSource === 'customAd') {
@@ -1258,7 +1319,7 @@ export default function Bitfocus() {
             customAd &&
             customAd.events.map((e) => ({ value: e.id, label: e.label }));
     } else if (triggerSource === 'ftc')
-        triggerOptions = ftc && ftcTriggerOptions(ftcFields);
+        triggerOptions = ftc && ftcTriggerOptions(ftcFieldCounts);
     const triggersAt = (row: number, column: number): TriggerId[] => {
         if (!triggerSource) return [];
         if (triggerSource === 'fms')
@@ -1267,7 +1328,7 @@ export default function Bitfocus() {
             );
         if (triggerSource === 'customAd')
             return customAdEventsAt(customAd, pageNumber, row, column);
-        return ftcTriggersAt(ftc?.triggers ?? {}, pageNumber, row, column);
+        return ftcTriggersAt(ftcAllTriggers(ftc), pageNumber, row, column);
     };
 
     // Point the chosen events at this button: drop what pressed it before,
@@ -1302,15 +1363,18 @@ export default function Bitfocus() {
         }
         if (triggerSource === 'ftc') {
             if (!ftc) return;
-            const triggers = { ...ftc.triggers };
-            ftcTriggersAt(triggers, loc.page, loc.row, loc.column).forEach(
-                (id) => delete triggers[id]
+            const all = ftcAllTriggers(ftc);
+            ftcTriggersAt(all, loc.page, loc.row, loc.column).forEach(
+                (id) => delete all[id]
             );
             events.forEach((e) => {
-                triggers[String(e)] = loc;
+                all[String(e)] = loc;
             });
             ftcSaveRef.current = true;
-            send('ftc:saveSettings', { triggers });
+            send(
+                'ftc:saveSettings',
+                ftcSplitTriggers(all, ftc.divisions?.length ?? 0)
+            );
             return;
         }
         if (!customAd) return;

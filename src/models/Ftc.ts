@@ -37,6 +37,9 @@ export interface FtcUpdate {
 }
 
 export interface FtcScorekeeperStatus {
+    // 1 for the main event; 2 and up for the extra divisions of a
+    // divisional championship (FtcDivisionSettings).
+    division: number;
     // host or host:port, '' when not set
     address: string;
     connected: boolean;
@@ -68,6 +71,17 @@ export type FtcTriggerMap = Record<
     { page: number; row: number; column: number }
 >;
 
+// Division 2 and up at a divisional championship. Division 1 is the main
+// event (FtcSettings address/eventCode/triggers), so a one-event setup has no
+// entries here. A blank address means division 1's scorekeeper. The event is
+// never guessed: a division without an event code stays disconnected.
+// Only division 1 records match videos.
+export interface FtcDivisionSettings {
+    address: string;
+    eventCode: string;
+    triggers: FtcTriggerMap;
+}
+
 export interface FtcSettings {
     address: string;
     eventCode: string;
@@ -75,4 +89,5 @@ export interface FtcSettings {
     triggers: FtcTriggerMap;
     matchSeconds: number;
     tailSeconds: number;
+    divisions: FtcDivisionSettings[];
 }

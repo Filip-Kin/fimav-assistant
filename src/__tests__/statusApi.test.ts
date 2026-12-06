@@ -37,11 +37,28 @@ jest.mock('../main/addons/autoav', () => ({
 jest.mock('../main/addons/ftc-scorekeeper', () => ({
     Instance: {
         getStatus: () => ({
+            division: 1,
             address: '127.0.0.1:8080',
             connected: true,
             eventCode: 'fimavtest',
         }),
     },
+    allStatus: () => [
+        {
+            division: 1,
+            address: '127.0.0.1:8080',
+            connected: true,
+            eventCode: 'fimavtest',
+            lastUpdate: null,
+        },
+        {
+            division: 2,
+            address: '127.0.0.1:8080',
+            connected: true,
+            eventCode: 'fimavtest2',
+            lastUpdate: { type: 'SHOW_MATCH', shortName: 'Q3', field: 2 },
+        },
+    ],
 }));
 jest.mock('../main/addons/upload-helper', () => ({
     __esModule: true,
@@ -216,6 +233,11 @@ describe('status API', () => {
     it('serves FTC, uploader, display and Companion status', async () => {
         const ftc = (await get('/api/status/ftc')).body;
         expect(ftc.eventCode).toBe('fimavtest');
+        expect(ftc.divisions.map((d: any) => d.eventCode)).toEqual([
+            'fimavtest',
+            'fimavtest2',
+        ]);
+        expect(ftc.divisions[1].lastUpdate.shortName).toBe('Q3');
         expect(ftc.recorder.waitingForScores[0].match).toBe('Q4');
         const upload = (await get('/api/status/upload')).body;
         expect(upload).toMatchObject({
