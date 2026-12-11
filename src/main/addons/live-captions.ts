@@ -5,14 +5,25 @@ import { appdataPath } from '../util';
 import { AddonLoggers } from './addon-loggers';
 import AddonPhaseTracker from './addon-phase';
 import AddonEvents from './addon-events';
-import { getStore } from '../store';
 import SerialQueue from '../serial-queue';
 import killByNameAndPort from './kill-process';
 import {
+    PinnedBuild,
     UpdateInfo,
-    checkForUpdate,
-    downloadRelease,
+    ensurePinnedBuild,
+    newestLocalVersion,
+    pinnedPath,
+    pinnedUpdateInfo,
 } from './release-download';
+
+// The build this app build runs: a prerelease (tag outputs-preview, which
+// GitHub's /latest never points at). Code, not a setting, so nothing persists
+// if the cart goes back to a release build of the app.
+const PINNED_LIVE_CAPTIONS: PinnedBuild = {
+    label: '1.11.4-outputs',
+    file: 'live-captions-1.11.4-outputs.exe',
+    url: 'https://github.com/FIRSTinMI/live-captions/releases/download/outputs-preview/live-captions-1.11.4-outputs.exe',
+};
 
 export default class LiveCaptions {
     private static instance: LiveCaptions;
@@ -109,26 +120,18 @@ export default class LiveCaptions {
 
         this.phase.set('updating');
 
-        // Update check + download is best-effort: if we're offline (e.g. at a
-        // venue) or the download fails, fall back to the newest local exe
-        // (live-captions-<version>.exe in userData) rather than throwing and
-        // leaving live-captions down.
-        const baseUrl = getStore().get('liveCaptionsDownloadBase');
-        const update = await this.checkForUpdate();
-        let currentVersion = update.current;
-        if (update.updateAvailable) {
-            this.logs.out.log(
-                `Found new version of live-captions, currently at ${currentVersion}, downloading ${update.latest}`
+        // The pinned build always runs; it is downloaded when missing. If it
+        // is missing and the download fails (offline at a venue), fall back
+        // to the newest local release exe rather than leaving live-captions
+        // down.
+        let currentVersion = PINNED_LIVE_CAPTIONS.label;
+        let exePath = pinnedPath(PINNED_LIVE_CAPTIONS);
+        if (!(await ensurePinnedBuild(PINNED_LIVE_CAPTIONS, this.logs.err))) {
+            currentVersion = newestLocalVersion('live-captions');
+            exePath = path.join(
+                appdataPath,
+                `live-captions-${currentVersion}.exe`
             );
-            try {
-                await downloadRelease(baseUrl, 'live-captions', update.latest);
-                currentVersion = update.latest;
-            } catch (e) {
-                this.logs.err.warn(
-                    `Update download failed, using local v${currentVersion}`,
-                    e
-                );
-            }
         }
 
         if (currentVersion === '0.0.0') {
@@ -144,9 +147,7 @@ export default class LiveCaptions {
         this.currentVersion = currentVersion;
 
         // Start the live-captions process
-        return this.startLiveCaptions(
-            path.join(appdataPath, `live-captions-${currentVersion}.exe`)
-        );
+        return this.startLiveCaptions(exePath);
     }
 
     // Stop live-captions. Kills EVERY instance (tracked or orphaned), not just
@@ -246,13 +247,11 @@ export default class LiveCaptions {
         return this.currentVersion;
     }
 
-    // Check GitHub for a newer live-captions without downloading it.
+    // Whether the pinned build still has to be fetched; no GitHub release
+    // check while a pin is set.
+    // eslint-disable-next-line class-methods-use-this
     public checkForUpdate(): Promise<UpdateInfo> {
-        return checkForUpdate(
-            'live-captions',
-            getStore().get('liveCaptionsDownloadBase'),
-            this.logs.err
-        );
+        return Promise.resolve(pinnedUpdateInfo(PINNED_LIVE_CAPTIONS));
     }
 
     public static get Instance(): LiveCaptions {

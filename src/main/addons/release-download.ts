@@ -82,24 +82,21 @@ export async function checkForUpdate(
     };
 }
 
-// Download <baseUrl>/download/v<version>/<name>-<version>.exe into userData.
-// The bytes go to a .part file that is renamed only once the download is
-// complete, so a failed or cut-off download never leaves a broken exe under
-// the name start() launches.
-export async function downloadRelease(
-    baseUrl: string,
-    name: string,
-    version: string
+// Download a URL into `target`. The bytes go to a .part file that is renamed
+// only once the download is complete, so a failed or cut-off download never
+// leaves a broken exe under the name start() launches.
+async function downloadTo(
+    url: string,
+    target: string,
+    label: string
 ): Promise<void> {
-    const target = path.join(appdataPath, `${name}-${version}.exe`);
     const part = `${target}.part`;
     try {
-        const res = await fetch(
-            `${baseUrl}/download/v${version}/${name}-${version}.exe`,
-            { signal: AbortSignal.timeout(15 * 60 * 1000) }
-        );
+        const res = await fetch(url, {
+            signal: AbortSignal.timeout(15 * 60 * 1000),
+        });
         if (!res.ok || res.body === null) {
-            throw new Error(`Download of ${name}: HTTP ${res.status}`);
+            throw new Error(`Download of ${label}: HTTP ${res.status}`);
         }
         // Node's Readable.fromWeb typing lags the DOM stream type.
         const body = Readable.fromWeb(res.body as any);
@@ -113,4 +110,65 @@ export async function downloadRelease(
         }
         throw e;
     }
+}
+
+// Download <baseUrl>/download/v<version>/<name>-<version>.exe into userData.
+export async function downloadRelease(
+    baseUrl: string,
+    name: string,
+    version: string
+): Promise<void> {
+    await downloadTo(
+        `${baseUrl}/download/v${version}/${name}-${version}.exe`,
+        path.join(appdataPath, `${name}-${version}.exe`),
+        name
+    );
+}
+
+// A build that is not a release: a fixed file in userData fetched from a
+// fixed URL. Its file name is not a clean x.y.z, so newestLocalVersion never
+// sees it. While an app build sets one, it is the build that runs.
+export interface PinnedBuild {
+    label: string;
+    file: string;
+    url: string;
+}
+
+export const pinnedPath = (pin: PinnedBuild): string =>
+    path.join(appdataPath, pin.file);
+
+// True when the pinned exe is in userData, downloading it first if it is not.
+// False when it is missing and the download failed (offline); the caller
+// falls back to the newest local release exe.
+export async function ensurePinnedBuild(
+    pin: PinnedBuild,
+    logger: LogFunctions
+): Promise<boolean> {
+    const target = pinnedPath(pin);
+    if (fs.existsSync(target)) return true;
+    try {
+        logger.log(`Downloading pinned build ${pin.label}`);
+        await downloadTo(pin.url, target, pin.file);
+        return true;
+    } catch (e) {
+        logger.warn(`Pinned build ${pin.label} could not be fetched`, e);
+        return false;
+    }
+}
+
+// What the version-click check reports while a pin is set: no update when
+// the pinned exe is present, the pin as the update when it is missing.
+export function pinnedUpdateInfo(pin: PinnedBuild): UpdateInfo {
+    if (fs.existsSync(pinnedPath(pin))) {
+        return {
+            current: pin.label,
+            latest: pin.label,
+            updateAvailable: false,
+        };
+    }
+    return {
+        current: newestLocalVersion('live-captions'),
+        latest: pin.label,
+        updateAvailable: true,
+    };
 }
