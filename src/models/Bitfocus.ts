@@ -635,6 +635,36 @@ export function matchActionDef(
     );
 }
 
+// The options saved for an action: its existing options first, then the
+// fields the editor shows (resolved), then the fixed ones. Saving re-adds the
+// action, and Companion fills every option not sent with its default, so an
+// option the editor has no field for (vMix transition's `mix`) must travel
+// along or an edit resets it. A newly created or re-typed action starts with
+// no options, so it gets Companion's defaults. The pre-split overlay
+// `functionID` is dropped (see migrateLegacyOverlayOptions).
+export function actionSaveOptions(
+    def: ActionDef,
+    options: Record<string, unknown>,
+    resolve: (_f: ActionField, _raw: unknown) => unknown
+): Record<string, unknown> {
+    const kept = Object.fromEntries(
+        Object.entries(options).filter(
+            ([k, v]) =>
+                v !== undefined &&
+                !(def.definitionId === 'overlayFunctions' && k === 'functionID')
+        )
+    );
+    return {
+        ...kept,
+        ...Object.fromEntries(
+            def.fields
+                .filter((f) => options[f.key] !== undefined)
+                .map((f) => [f.key, resolve(f, options[f.key])])
+        ),
+        ...def.fixed,
+    };
+}
+
 // A vMix input for the picker: the key to store, title and number to show.
 // `bitfocus:getVmixInputs` returns a list of these (main/bitfocus.ts's
 // vmixInputOptions) instead of plain title strings, so the editor can tell a

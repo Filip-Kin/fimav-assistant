@@ -6,6 +6,7 @@ import { getStore } from '../store';
 import { companionUrl } from '../bitfocus';
 import {
     FTC_UPDATE_TYPES,
+    FtcDivisionSettings,
     FtcScorekeeperStatus,
     FtcEventOption,
     FtcTriggerMap,
@@ -30,6 +31,12 @@ import {
 // "<type>:<field>" is pressed, the same job the FMS audience display does for
 // FRC (FTC's official display cannot press Companion buttons).
 //
+// Divisional championships: one client per division. Division 1 is the main
+// event (Instance: the ftc.* settings, auto-scan, recording). Divisions 2 and
+// up (ftc.divisions) each follow their own event, on division 1's scorekeeper
+// unless they name another, and press their own Companion buttons. They never
+// guess an event, and division 1's guess skips the events they follow.
+//
 // Started and stopped with the other add-ons (see index.ts). It runs no
 // process of its own, so it has none of the download, kill sweep or phase
 // plumbing: getStatus() and the 'status' event say whether it is connected.
@@ -51,8 +58,27 @@ type FtcEventDetails = {
     end?: number;
 };
 
+function extraDivisions(): FtcDivisionSettings[] {
+    const list = getStore().get('ftc.divisions', []);
+    return Array.isArray(list) ? list : [];
+}
+
 export default class FtcScorekeeper extends EventEmitter {
     private static instance: FtcScorekeeper;
+
+    // Divisions 2 and up, in order (index 0 is division 2).
+    private static extras: FtcScorekeeper[] = [];
+
+    // 'status' with every division's status (division 1 first) on any change.
+    public static readonly divisionEvents = new EventEmitter();
+
+    public readonly division: number;
+
+    constructor(division = 1) {
+        super();
+        this.division = division;
+        this.status = { ...this.status, division };
+    }
 
     private ws: WebSocket | null = null;
 
@@ -67,6 +93,7 @@ export default class FtcScorekeeper extends EventEmitter {
     private shownMatches = new Set<string>();
 
     private status: FtcScorekeeperStatus = {
+        division: 1,
         address: '',
         connected: false,
         eventCode: null,
@@ -90,16 +117,54 @@ export default class FtcScorekeeper extends EventEmitter {
     private setStatus(patch: Partial<FtcScorekeeperStatus>) {
         this.status = { ...this.status, ...patch };
         this.emit('status', this.getStatus());
+        FtcScorekeeper.divisionEvents.emit(
+            'status',
+            FtcScorekeeper.allStatus()
+        );
+    }
+
+    // This division's address, event and triggers. A division with a blank
+    // address uses division 1's scorekeeper.
+    private settings(): FtcDivisionSettings {
+        const store = getStore();
+        const main: FtcDivisionSettings = {
+            address: store.get('ftc.address', '').trim(),
+            eventCode: store.get('ftc.eventCode', '').trim(),
+            triggers: store.get('ftc.triggers', {}) as FtcTriggerMap,
+        };
+        if (this.division === 1) return main;
+        const d = extraDivisions()[this.division - 2];
+        return {
+            address: (d?.address ?? '').trim() || main.address,
+            eventCode: (d?.eventCode ?? '').trim(),
+            triggers: d?.triggers ?? {},
+        };
+    }
+
+    // Event codes the other divisions follow, for division 1's guess.
+    private otherDivisionEvents(): string[] {
+        return extraDivisions()
+            .map((d, i) => (i + 2 === this.division ? '' : d.eventCode.trim()))
+            .filter(Boolean);
     }
 
     // (Re)connect using the stored address. Safe to call any time; a blank
-    // address leaves it stopped.
+    // address leaves it stopped, and so does a division 2+ with no event.
     public start() {
         this.stop();
-        const address = getStore().get('ftc.address', '').trim();
+        const { address, eventCode } = this.settings();
         this.status = { ...this.status, address };
         if (!address) {
             this.setStatus({ connected: false, error: null });
+            return;
+        }
+        if (this.division > 1 && !eventCode) {
+            this.setStatus({
+                connected: false,
+                eventCode: null,
+                eventName: null,
+                error: 'No event set',
+            });
             return;
         }
         this.stopped = false;
@@ -165,20 +230,22 @@ export default class FtcScorekeeper extends EventEmitter {
     // choice. Order: the ftc.eventCode setting when listed; else the newest
     // start among events that are not Archived (a failed details request
     // counts as unknown status); else the newest of any status; else list
-    // order.
+    // order. Events another division follows (`taken`) are never guessed.
     private static async pickEvent(
         base: string,
-        eventCodes: string[],
-        wanted: string
+        listed: string[],
+        wanted: string,
+        taken: string[] = []
     ): Promise<{ code: string; ev: FtcEventDetails; active: string[] }> {
-        if (!eventCodes.length) throw new Error('No event on the scorekeeper');
-        if (wanted && eventCodes.includes(wanted)) {
+        if (wanted && listed.includes(wanted)) {
             return {
                 code: wanted,
                 ev: (await FtcScorekeeper.fetchEvent(base, wanted)) ?? {},
                 active: [],
             };
         }
+        const eventCodes = listed.filter((c) => !taken.includes(c));
+        if (!eventCodes.length) throw new Error('No event on the scorekeeper');
         const details = await Promise.all(
             eventCodes.map((c) => FtcScorekeeper.fetchEvent(base, c))
         );
@@ -227,11 +294,15 @@ export default class FtcScorekeeper extends EventEmitter {
             const { eventCodes } = (await res.json()) as {
                 eventCodes?: string[];
             };
-            const wanted = getStore().get('ftc.eventCode', '').trim();
+            const { eventCode: wanted } = this.settings();
+            if (this.division > 1 && !(eventCodes ?? []).includes(wanted)) {
+                throw new Error(`No event ${wanted} on the scorekeeper`);
+            }
             const { code, ev, active } = await FtcScorekeeper.pickEvent(
                 base,
                 eventCodes ?? [],
-                wanted
+                wanted,
+                this.otherDivisionEvents()
             );
             if (this.stopped) return;
             this.setStatus({
@@ -250,7 +321,9 @@ export default class FtcScorekeeper extends EventEmitter {
             );
             this.ws = ws;
             ws.on('open', () => {
-                logger.info(`Connected to FTC Live ${address} event ${code}`);
+                logger.info(
+                    `Division ${this.division}: connected to FTC Live ${address} event ${code}`
+                );
                 this.setStatus({ connected: true, error: null });
             });
             ws.on('message', (data) => this.onMessage(String(data)));
@@ -312,20 +385,21 @@ export default class FtcScorekeeper extends EventEmitter {
         const key = `${update.number}:${update.field}`;
         if (update.type === 'SHOW_MATCH') this.shownMatches.add(key);
         if (update.type === 'MATCH_START' && !this.shownMatches.has(key)) {
-            await FtcScorekeeper.pressTrigger({
+            await this.pressTrigger({
                 ...update,
                 type: 'SHOW_MATCH',
             });
         }
         if (update.type === 'MATCH_START') this.shownMatches.delete(key);
-        await FtcScorekeeper.pressTrigger(update);
+        await this.pressTrigger(update);
     }
 
-    // Press the Companion button mapped to this update, if FTC automations are
-    // on. Never throws: a missing Companion never affects the stream.
-    private static async pressTrigger(update: FtcUpdate): Promise<void> {
+    // Press this division's Companion button mapped to this update, if FTC
+    // automations are on. Never throws: a missing Companion never affects
+    // the stream.
+    private async pressTrigger(update: FtcUpdate): Promise<void> {
         if (!getStore().get('ftc.automations', true)) return;
-        const triggers = getStore().get('ftc.triggers', {}) as FtcTriggerMap;
+        const { triggers } = this.settings();
         const loc = triggers[`${update.type}:${update.field}`];
         if (!loc) return;
         try {
@@ -336,7 +410,10 @@ export default class FtcScorekeeper extends EventEmitter {
                 { method: 'POST', signal: AbortSignal.timeout(3000) }
             );
         } catch (e: any) {
-            logger.warn(`Companion press for ${update.type} failed`, e.message);
+            logger.warn(
+                `Division ${this.division}: Companion press for ${update.type} failed`,
+                e.message
+            );
         }
     }
 
@@ -458,5 +535,36 @@ export default class FtcScorekeeper extends EventEmitter {
     public static get Instance(): FtcScorekeeper {
         if (!this.instance) this.instance = new this();
         return this.instance;
+    }
+
+    // Division 1 first, then 2 and up.
+    public static all(): FtcScorekeeper[] {
+        return [FtcScorekeeper.Instance, ...FtcScorekeeper.extras];
+    }
+
+    public static allStatus(): FtcScorekeeperStatus[] {
+        return FtcScorekeeper.all().map((k) => k.getStatus());
+    }
+
+    // (Re)start every division from the settings: one client per entry in
+    // ftc.divisions, and division 1. Removed divisions are stopped.
+    public static startAll() {
+        const wanted = extraDivisions().length;
+        FtcScorekeeper.extras.slice(wanted).forEach((k) => k.stop());
+        FtcScorekeeper.extras = FtcScorekeeper.extras.slice(0, wanted);
+        while (FtcScorekeeper.extras.length < wanted) {
+            FtcScorekeeper.extras.push(
+                new FtcScorekeeper(FtcScorekeeper.extras.length + 2)
+            );
+        }
+        FtcScorekeeper.all().forEach((k) => k.start());
+        FtcScorekeeper.divisionEvents.emit(
+            'status',
+            FtcScorekeeper.allStatus()
+        );
+    }
+
+    public static stopAll() {
+        FtcScorekeeper.all().forEach((k) => k.stop());
     }
 }

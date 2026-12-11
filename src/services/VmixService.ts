@@ -357,13 +357,25 @@ export default class VmixService {
         return match.key;
     }
 
-    async AddLiveCaptionsInput(): Promise<void> {
-        const key = await this.addBrowserInputNamed(
-            'http://127.0.0.1:3000/',
-            '127.0.0.1',
-            'Live Captions'
-        );
-        if (!key) throw new Error('Could not find the new Live Captions input');
+    // Output 0 is the one caption page of a one-event setup ("/"). At a
+    // divisional championship division N's page is live-captions output
+    // N - 1 ("/?output=N-1"), in an input named "Live Captions N".
+    async AddLiveCaptionsInput(output = 0): Promise<void> {
+        const url =
+            output > 0
+                ? `http://127.0.0.1:3000/?output=${output}`
+                : 'http://127.0.0.1:3000/';
+        const name = output > 0 ? `Live Captions ${output + 1}` : 'Live Captions';
+        const key = await this.addBrowserInputNamed(url, '127.0.0.1', name);
+        if (!key) throw new Error(`Could not find the new ${name} input`);
+    }
+
+    // Titles of every vMix input.
+    async InputTitles(): Promise<string[]> {
+        const parsed = await this.GetBase();
+        const inputs = parsed?.vmix?.inputs?.input;
+        const list = Array.isArray(inputs) ? inputs : [inputs].filter(Boolean);
+        return list.map((i: any) => String(i?.title ?? ''));
     }
 
     // The audience display browser input: the FMS display or our custom one

@@ -25,8 +25,6 @@ export default class Addons {
     private audienceDisplay: AudienceDisplayAddon =
         AudienceDisplayAddon.Instance;
 
-    private ftcScorekeeper: FtcScorekeeper = FtcScorekeeper.Instance;
-
     public init(): Addons {
         this.restartAll();
         return this;
@@ -40,7 +38,7 @@ export default class Addons {
         // where a running cut must carry on.
         killRunningFfmpeg();
         this.HWPing.stop();
-        this.ftcScorekeeper.stop();
+        FtcScorekeeper.stopAll();
         await Promise.all([
             this.liveCaptions.stop(),
             this.youtubeUploader.stop(),
@@ -78,8 +76,9 @@ export default class Addons {
         // in-season and the season change in register-events flips it)
         this.audienceDisplay.start();
 
-        // Connect to the FTC Live scorekeeper if one is set
-        this.ftcScorekeeper.start();
+        // Connect to the FTC Live scorekeeper if one is set, one client per
+        // division
+        FtcScorekeeper.startAll();
     }
 
     // Manage the logs, removing old and moving old copies to a new folder
