@@ -40,6 +40,7 @@ import {
     FEEDBACK_DEFS,
     FMS_BITFOCUS_EVENTS,
     FmsAutomationConfig,
+    actionSaveOptions,
     matchActionDef,
     matchFeedbackDef,
     matchVmixInput,
@@ -1244,18 +1245,10 @@ export default function Bitfocus() {
             return {
                 definitionId: def.definitionId,
                 connectionId: connectionFor(def.module),
-                // Only the fields the editor shows; Companion fills the rest.
-                options: {
-                    ...Object.fromEntries(
-                        def.fields
-                            .filter((f) => a.options[f.key] !== undefined)
-                            .map((f) => [
-                                f.key,
-                                resolveFieldValue(f, a.options[f.key]),
-                            ])
-                    ),
-                    ...def.fixed,
-                },
+                // The action's own options (including ones the editor shows
+                // no field for) with the shown fields resolved; Companion
+                // fills only what a new action lacks.
+                options: actionSaveOptions(def, a.options, resolveFieldValue),
             };
         });
         const resolvedFeedbacks = feedbacks.map((f) => {
